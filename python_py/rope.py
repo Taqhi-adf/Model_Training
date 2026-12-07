@@ -1,0 +1,575 @@
+from pathlib import Path
+import pickle
+import random
+import sys
+from typing import Dict, Optional, Tuple
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+import torch.nn as nn
+from torch.nn import functional as F
+from torch.optim.lr_scheduler import CosineAnnealingLR
+from tqdm import tqdm
+
+# Ensure repository root is on sys.path so `minbpe` and `transformer` can be imported.
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from minbpe import RegexTokenizer
+
+try:
+    from transformer.model_rope import GPTLanguageModel
+except ImportError:
+
+    def precompute_rope_freqs(
+        dim: int,
+        end: int,
+        theta: float = 10000.0,
+        device: Optional[torch.device] = None,
+    ) -> torch.Tensor:
+        """Compute rotary frequency angles of shape (end, dim // 2)."""
+        freqs = 1.0 / (theta ** (torch.arange(0, dim, 2, device=device).float() / dim))
+        t = torch.arange(end, device=device, dtype=torch.float32)
+        return torch.outer(t, freqs)
+
+    def apply_rotary_emb(x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
+        """Apply RoPE to tensor of shape (batch, heads, seq_len, head_dim)."""
+        _, _, seq_len, head_dim = x.shape
+        x_pairs = x.float().reshape(*x.shape[:-1], head_dim // 2, 2)
+        cos = torch.cos(freqs[:seq_len]).unsqueeze(0).unsqueeze(0)
+        sin = torch.sin(freqs[:seq_len]).unsqueeze(0).unsqueeze(0)
+        x0 = x_pairs[..., 0]
+        x1 = x_pairs[..., 1]
+        out0 = x0 * cos - x1 * sin
+        out1 = x0 * sin + x1 * cos
+        return torch.stack((out0, out1), dim=-1).flatten(-2).type_as(x)
+
+    class RopeSelfAttention(nn.Module):
+        """Multi-head causal self-attention with Rotary Position Embeddings."""
+
+        def __init__(
+            self,
+            embedding_size: int,
+            number_of_heads: int,
+            block_size: int,
+            dropout: float,
+        ) -> None:
+            super().__init__()
+            self.number_of_heads = number_of_heads
+            self.head_dim = embedding_size // number_of_heads
+            self.qkv_proj = nn.Linear(embedding_size, 3 * embedding_size, bias=False)
+            self.out_proj = nn.Linear(embedding_size, embedding_size)
+            self.attn_dropout = nn.Dropout(dropout)
+            self.resid_dropout = nn.Dropout(dropout)
+            self.register_buffer("tril", torch.tril(torch.ones(block_size, block_size)))
+            self.register_buffer(
+                "rope_freqs",
+                precompute_rope_freqs(self.head_dim, block_size),
+            )
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            batch_size, seq_len, channels = x.shape
+            qkv = self.qkv_proj(x).view(
+                batch_size, seq_len, 3, self.number_of_heads, self.head_dim
+            )
+            q, k, v = qkv.unbind(dim=2)
+            q = q.transpose(1, 2)
+            k = k.transpose(1, 2)
+            v = v.transpose(1, 2)
+
+            freqs = self.rope_freqs[:seq_len].to(x.device)
+            q = apply_rotary_emb(q, freqs)
+            k = apply_rotary_emb(k, freqs)
+
+            weights = (q @ k.transpose(-2, -1)) * (self.head_dim**-0.5)
+            weights = weights.masked_fill(
+                self.tril[:seq_len, :seq_len] == 0, float("-inf")
+            )
+            probs = self.attn_dropout(F.softmax(weights, dim=-1))
+            out = (
+                (probs @ v)
+                .transpose(1, 2)
+                .contiguous()
+                .view(batch_size, seq_len, channels)
+            )
+            return self.resid_dropout(self.out_proj(out))
+
+    class FeedForward(nn.Module):
+        """Position-wise MLP block."""
+
+        def __init__(self, embedding_size: int, dropout: float) -> None:
+            super().__init__()
+            self.net = nn.Sequential(
+                nn.Linear(embedding_size, 4 * embedding_size),
+                nn.ReLU(),
+                nn.Linear(4 * embedding_size, embedding_size),
+                nn.Dropout(dropout),
+            )
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.net(x)
+
+    class RopeBlock(nn.Module):
+        """Transformer block using RoPE attention and MLP."""
+
+        def __init__(
+            self,
+            embedding_size: int,
+            number_of_heads: int,
+            block_size: int,
+            dropout: float,
+        ) -> None:
+            super().__init__()
+            self.ln1 = nn.LayerNorm(embedding_size)
+            self.attn = RopeSelfAttention(
+                embedding_size=embedding_size,
+                number_of_heads=number_of_heads,
+                block_size=block_size,
+                dropout=dropout,
+            )
+            self.ln2 = nn.LayerNorm(embedding_size)
+            self.ffn = FeedForward(embedding_size=embedding_size, dropout=dropout)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            x = x + self.attn(self.ln1(x))
+            x = x + self.ffn(self.ln2(x))
+            return x
+
+    class GPTLanguageModel(nn.Module):
+        """Decoder-only Transformer language model with RoPE."""
+
+        def __init__(
+            self,
+            vocab_size: int,
+            block_size: int = 1024,
+            embedding_size: int = 256,
+            number_of_heads: int = 16,
+            number_of_blocks: int = 4,
+            dropout: float = 0.2,
+            device: str | torch.device = "cpu",
+        ) -> None:
+            super().__init__()
+            self.block_size = block_size
+            self.device = torch.device(device)
+            self.token_embedding_table = nn.Embedding(vocab_size, embedding_size)
+            self.blocks = nn.Sequential(
+                *[
+                    RopeBlock(
+                        embedding_size=embedding_size,
+                        number_of_heads=number_of_heads,
+                        block_size=block_size,
+                        dropout=dropout,
+                    )
+                    for _ in range(number_of_blocks)
+                ]
+            )
+            self.final_layer_norm = nn.LayerNorm(embedding_size)
+            self.final_linear_layer = nn.Linear(embedding_size, vocab_size)
+            self.apply(self._init_weights)
+
+        def _init_weights(self, module: nn.Module) -> None:
+            if isinstance(module, (nn.Linear, nn.Embedding)):
+                torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
+                if isinstance(module, nn.Linear) and module.bias is not None:
+                    torch.nn.init.zeros_(module.bias)
+
+        def forward(
+            self,
+            input_tokens: torch.Tensor,
+            targets: Optional[torch.Tensor] = None,
+        ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+            batch_size, seq_len = input_tokens.shape
+            if seq_len > self.block_size:
+                raise ValueError(
+                    f"Sequence length ({seq_len}) exceeds block_size ({self.block_size})."
+                )
+            x = self.token_embedding_table(input_tokens)
+            x = self.blocks(x)
+            x = self.final_layer_norm(x)
+            logits = self.final_linear_layer(x)
+
+            loss: Optional[torch.Tensor] = None
+            if targets is not None:
+                _, _, channels = logits.shape
+                loss = F.cross_entropy(
+                    logits.view(batch_size * seq_len, channels),
+                    targets.view(batch_size * seq_len),
+                )
+            return logits, loss
+
+        @torch.no_grad()
+        def generate(
+            self, input_tokens: torch.Tensor, max_new_tokens: int
+        ) -> torch.Tensor:
+            for _ in range(max_new_tokens):
+                cropped_input = input_tokens[:, -self.block_size :]
+                logits, _ = self(cropped_input)
+                probs = F.softmax(logits[:, -1, :], dim=-1)
+                idx_next = torch.multinomial(probs, num_samples=1)
+                input_tokens = torch.cat((input_tokens, idx_next), dim=1)
+            return input_tokens
+
+
+BLOCK_SIZE = 1024
+N_EMBD = 256
+N_HEAD = 16
+N_LAYER = 4
+DROPOUT = 0.2
+BATCH_SIZE = 4
+NUM_EPOCHS = 1
+GRADIENT_ACCUMULATION_STEPS = 8
+EVAL_INTERVAL = 5000 // GRADIENT_ACCUMULATION_STEPS
+SAVE_INTERVAL = 10000 // GRADIENT_ACCUMULATION_STEPS
+EVAL_BATCHES = 1000
+MAX_LEARNING_RATE = 3e-4
+MIN_LEARNING_RATE = 3e-5
+WARMUP_RATIO = 0.1
+TRAIN_SPLIT_RATIO = 0.9
+SEED = 3647
+
+
+def load_tokenizer(model_file: Path) -> RegexTokenizer:
+    """Load trained RegexTokenizer from disk."""
+    if not model_file.exists() or not model_file.is_file():
+        raise FileNotFoundError(f"Tokenizer file not found: {model_file}")
+    tokenizer = RegexTokenizer()
+    tokenizer.load(model_file=str(model_file))
+    return tokenizer
+
+
+def get_vocab_size(tokenizer: RegexTokenizer) -> int:
+    """Return total vocabulary size including special tokens."""
+    return len(tokenizer.vocab) + len(tokenizer.special_tokens)
+
+
+def load_memmap_data(npy_path: Path) -> np.memmap:
+    """Load encoded token array as a read-only memory-mapped array."""
+    if not npy_path.exists() or not npy_path.is_file():
+        raise FileNotFoundError(f"Encoded dataset not found: {npy_path}")
+    return np.load(npy_path, mmap_mode="r")
+
+
+def get_evaluation_indices(
+    split: str,
+    data_len: int,
+    split_index: int,
+    block_size: int,
+    eval_batches: int,
+) -> torch.Tensor:
+    """Sample fixed block indices for repeatable periodic loss estimation."""
+    start, end = (0, split_index) if split == "train" else (split_index, data_len)
+    num_blocks = (end - start - 1) // block_size
+    if num_blocks <= 0:
+        raise ValueError(
+            f"Not enough blocks in '{split}' split for block_size={block_size}."
+        )
+    return torch.randint(0, num_blocks, (eval_batches,))
+
+
+def get_batch_for_loss_estimation(
+    split: str,
+    block_indices: list[int],
+    data: np.memmap,
+    split_index: int,
+    block_size: int,
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Load a batch of sequence pairs from specified block indices."""
+    start = 0 if split == "train" else split_index
+    x_list = []
+    y_list = []
+    for idx in block_indices:
+        block_start = start + (idx * block_size)
+        x_list.append(data[block_start : block_start + block_size])
+        y_list.append(data[block_start + 1 : block_start + block_size + 1])
+
+    x_batch = torch.from_numpy(np.asarray(x_list, dtype=np.int64)).to(device)
+    y_batch = torch.from_numpy(np.asarray(y_list, dtype=np.int64)).to(device)
+    return x_batch, y_batch
+
+
+@torch.no_grad()
+def estimate_loss(
+    model: nn.Module,
+    eval_indices: Dict[str, torch.Tensor],
+    data: np.memmap,
+    split_index: int,
+    block_size: int,
+    device: torch.device,
+) -> Dict[str, float]:
+    """Estimate mean cross-entropy loss across pre-sampled evaluation block indices."""
+    model.eval()
+    output: Dict[str, float] = {}
+    for split in ("train", "val"):
+        losses: list[float] = []
+        for idx in eval_indices[split].tolist():
+            x_batch, y_batch = get_batch_for_loss_estimation(
+                split=split,
+                block_indices=[idx],
+                data=data,
+                split_index=split_index,
+                block_size=block_size,
+                device=device,
+            )
+            _, loss = model(x_batch, y_batch)
+            losses.append(loss.item())
+        output[split] = sum(losses) / len(losses)
+    model.train()
+    return output
+
+
+def save_checkpoint(
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    epoch: int,
+    loss: float,
+    file_path: Path,
+) -> None:
+    """Save model state, optimizer state, epoch, and loss to disk."""
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    checkpoint = {
+        "epoch": epoch,
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "loss": loss,
+    }
+    torch.save(checkpoint, file_path)
+
+
+def plot_losses(
+    train_losses: list[float],
+    val_losses: list[float],
+    save_path: Optional[Path] = None,
+) -> None:
+    """Plot training and validation loss curves over evaluation steps."""
+    plt.figure(figsize=(10, 5))
+    plt.plot(train_losses, label="Train Loss")
+    plt.plot(val_losses, label="Validation Loss")
+    plt.xlabel("Evaluation Step")
+    plt.ylim(bottom=0)
+    plt.ylabel("Loss")
+    plt.title("Training and Validation Loss Over Time")
+    plt.legend()
+    plt.grid(True)
+    if save_path is not None:
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        plt.savefig(save_path, bbox_inches="tight")
+    plt.show()
+
+
+def save_loss_histories(
+    train_losses: list[float],
+    val_losses: list[float],
+    loss_dir: Path,
+) -> None:
+    """Persist train and validation loss lists as pickle files."""
+    loss_dir.mkdir(parents=True, exist_ok=True)
+    with (loss_dir / "train_losses.pkl").open("wb") as f:
+        pickle.dump(train_losses, f)
+    with (loss_dir / "val_losses.pkl").open("wb") as f:
+        pickle.dump(val_losses, f)
+
+
+def main() -> None:
+    random.seed(SEED)
+    torch.manual_seed(SEED)
+    torch.set_float32_matmul_precision("high")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    script_dir = Path(__file__).resolve().parent
+    tokenizer_path = (
+        script_dir / "../output/tokenizer/darija_tokenizer.model"
+    ).resolve()
+    encoded_data_path = (
+        script_dir / "../output/encoded_data/encoded_atlaset.npy"
+    ).resolve()
+    checkpoint_dir = (script_dir / "../output/pre_training/rope").resolve()
+    loss_dir = (script_dir / "../loss_values/rope").resolve()
+    loss_plot_path = loss_dir / "loss_curve.png"
+
+    tokenizer = load_tokenizer(tokenizer_path)
+    vocab_size = get_vocab_size(tokenizer)
+
+    model = GPTLanguageModel(
+        vocab_size=vocab_size,
+        block_size=BLOCK_SIZE,
+        embedding_size=N_EMBD,
+        number_of_heads=N_HEAD,
+        number_of_blocks=N_LAYER,
+        dropout=DROPOUT,
+        device=device,
+    ).to(device)
+
+    param_millions = sum(p.numel() for p in model.parameters()) / 1e6
+    print(
+        f"Device: {device} | Vocab size: {vocab_size} | Parameters: {param_millions:.2f}M"
+    )
+
+    data = load_memmap_data(encoded_data_path)
+    print(f"Data shape: {data.shape}")
+
+    split_index = int(TRAIN_SPLIT_RATIO * len(data))
+    print(f"Split index: {split_index}")
+
+    eval_indices = {
+        "train": get_evaluation_indices(
+            "train", len(data), split_index, BLOCK_SIZE, EVAL_BATCHES
+        ),
+        "val": get_evaluation_indices(
+            "val", len(data), split_index, BLOCK_SIZE, EVAL_BATCHES
+        ),
+    }
+
+    non_overlapping_blocks = (split_index - 1) // BLOCK_SIZE
+    total_batches_per_epoch = non_overlapping_blocks // BATCH_SIZE
+    max_iters = total_batches_per_epoch * NUM_EPOCHS
+    optimizer_steps_total = max_iters // GRADIENT_ACCUMULATION_STEPS
+    warmup_iters = int(WARMUP_RATIO * optimizer_steps_total)
+    cosine_steps = max(1, optimizer_steps_total - warmup_iters)
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=MAX_LEARNING_RATE)
+    scheduler = CosineAnnealingLR(
+        optimizer=optimizer,
+        T_max=cosine_steps,
+        eta_min=MIN_LEARNING_RATE,
+    )
+
+    batches_processed_total = 0
+    optimizer_steps = 0
+    train_losses: list[float] = []
+    val_losses: list[float] = []
+    last_loss_val = float("nan")
+
+    print(f"Total non-overlapping blocks: {non_overlapping_blocks}")
+    print(f"Batches per epoch: {total_batches_per_epoch}")
+    print(f"Total optimizer steps (max_iters): {max_iters}")
+    print(f"Warmup iterations: {warmup_iters}")
+
+    for epoch in range(NUM_EPOCHS):
+        print(f"Starting epoch {epoch + 1}/{NUM_EPOCHS}")
+        model.train()
+        optimizer.zero_grad(set_to_none=True)
+
+        pbar = tqdm(
+            range(0, non_overlapping_blocks, BATCH_SIZE),
+            desc=f"Epoch {epoch + 1}/{NUM_EPOCHS}",
+            total=total_batches_per_epoch,
+        )
+
+        for i in pbar:
+            x_list = []
+            y_list = []
+            batch_end_index = min(i + BATCH_SIZE, non_overlapping_blocks)
+
+            for block_idx in range(i, batch_end_index):
+                block_start = block_idx * BLOCK_SIZE
+                x_list.append(data[block_start : block_start + BLOCK_SIZE])
+                y_list.append(data[block_start + 1 : block_start + BLOCK_SIZE + 1])
+
+            if not x_list:
+                continue
+
+            x_batch = torch.from_numpy(np.asarray(x_list, dtype=np.int64)).to(device)
+            y_batch = torch.from_numpy(np.asarray(y_list, dtype=np.int64)).to(device)
+
+            _, loss = model(x_batch, y_batch)
+            last_loss_val = loss.item()
+            scaled_loss = loss / GRADIENT_ACCUMULATION_STEPS
+            scaled_loss.backward()
+
+            batches_processed_total += 1
+
+            if batches_processed_total % GRADIENT_ACCUMULATION_STEPS == 0:
+                optimizer_steps += 1
+
+                if warmup_iters > 0 and optimizer_steps < warmup_iters:
+                    lr_now = MAX_LEARNING_RATE * optimizer_steps / warmup_iters
+                    for param_group in optimizer.param_groups:
+                        param_group["lr"] = lr_now
+                elif warmup_iters > 0 and optimizer_steps == warmup_iters:
+                    for param_group in optimizer.param_groups:
+                        param_group["lr"] = MAX_LEARNING_RATE
+
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+
+                if optimizer_steps >= warmup_iters:
+                    scheduler.step()
+
+                current_lr = optimizer.param_groups[0]["lr"]
+                pbar.set_postfix(
+                    loss=f"{last_loss_val:.4f}",
+                    lr=f"{current_lr:.6f}",
+                    step=f"{optimizer_steps}/{optimizer_steps_total}",
+                )
+
+                if EVAL_INTERVAL > 0 and optimizer_steps % EVAL_INTERVAL == 0:
+                    eval_losses = estimate_loss(
+                        model=model,
+                        eval_indices=eval_indices,
+                        data=data,
+                        split_index=split_index,
+                        block_size=BLOCK_SIZE,
+                        device=device,
+                    )
+                    print(
+                        f"\nStep {optimizer_steps}: "
+                        f"train loss {eval_losses['train']:.4f}, "
+                        f"val loss {eval_losses['val']:.4f}, "
+                        f"lr {current_lr:.6f}"
+                    )
+                    train_losses.append(eval_losses["train"])
+                    val_losses.append(eval_losses["val"])
+                    model.train()
+
+                if SAVE_INTERVAL > 0 and optimizer_steps % SAVE_INTERVAL == 0:
+                    print(f"\nSaving checkpoint at step {optimizer_steps}...")
+                    save_checkpoint(
+                        model=model,
+                        optimizer=optimizer,
+                        epoch=epoch + 1,
+                        loss=last_loss_val,
+                        file_path=checkpoint_dir
+                        / f"checkpoint_step_{optimizer_steps}.pth",
+                    )
+
+    if batches_processed_total % GRADIENT_ACCUMULATION_STEPS != 0:
+        optimizer_steps += 1
+        if warmup_iters > 0 and optimizer_steps < warmup_iters:
+            lr_now = MAX_LEARNING_RATE * optimizer_steps / warmup_iters
+            for param_group in optimizer.param_groups:
+                param_group["lr"] = lr_now
+
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        print(f"\nPerformed final optimizer step ({optimizer_steps}).")
+        if optimizer_steps >= warmup_iters:
+            scheduler.step()
+
+    print("\nSaving final checkpoint...")
+    final_eval = estimate_loss(
+        model=model,
+        eval_indices=eval_indices,
+        data=data,
+        split_index=split_index,
+        block_size=BLOCK_SIZE,
+        device=device,
+    )
+    save_checkpoint(
+        model=model,
+        optimizer=optimizer,
+        epoch=NUM_EPOCHS,
+        loss=final_eval["val"],
+        file_path=checkpoint_dir / f"checkpoint_final_step_{optimizer_steps}.pth",
+    )
+
+    save_loss_histories(train_losses, val_losses, loss_dir=loss_dir)
+    print(f"Saved loss histories to: {loss_dir}")
+    print("Training finished.")
+
+    plot_losses(train_losses, val_losses, save_path=loss_plot_path)
+
+
+if __name__ == "__main__":
+    main()

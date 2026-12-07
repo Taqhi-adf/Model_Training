@@ -1,0 +1,11 @@
+matplotlib
+numpy
+tiktoken
+torch
+ipykernel
+tqdm
+pandas
+regex
+
+
+
